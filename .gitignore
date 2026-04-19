@@ -1,0 +1,26 @@
+# R
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+
+# Quarto renders
+/_freeze/
+/docs/
+/.quarto/
+*_files/
+*_cache/
+
+# Data (generated at runtime)
+data/*.csv
+data/*.rds
+data/*.RData
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Credentials / secrets
+.env
+*.pem

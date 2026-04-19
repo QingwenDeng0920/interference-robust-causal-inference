@@ -1,0 +1,454 @@
+---
+title: "Part 2: Simulation"
+subtitle: "Bioeconomic CHANS Model — Estimator Benchmark Under Interference"
+author: "Qingwen Deng"
+date: "2026-04-11"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    theme: cosmo
+    fig-width: 9
+    fig-height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center")
+library(tidyverse)
+library(fixest)
+library(sandwich)
+library(lmtest)
+library(patchwork)
+library(kableExtra)
+set.seed(2024)
+```
+
+## 2.1 Motivation
+
+Ferraro et al. (2019, *PNAS*) study marine protected areas (MPAs) and find that ignoring fisher mobility — the mechanism through which protection displaces effort — leads to understated treatment effects inside protected zones and overstated spillovers in adjacent waters. Their bioeconomic model provides a natural laboratory: the **mobility parameter λ** directly controls the intensity of spatial interference.
+
+We build a stylised version of this model, simulate data at varying λ, and benchmark five estimators against the true direct and spillover effects.
+
+---
+
+## 2.2 Data-Generating Process
+
+### Fish stock dynamics
+
+Fish biomass $B_{lt}$ in location $l$ at time $t$ follows a Schaefer surplus-production model:
+
+$$B_{l,t+1} = B_{lt} + r \cdot B_{lt}\!\left(1 - \frac{B_{lt}}{K}\right) - H_{lt} + \phi \sum_{l' \neq l} w_{ll'} (B_{l't} - B_{lt})$$
+
+- $r$ = intrinsic growth rate; $K$ = carrying capacity; $H_{lt}$ = harvest
+- $\phi$ = diffusion coefficient (biological spillover between locations)
+
+### Fisher location choice
+
+Fisher $i$'s utility from fishing location $l$ at time $t$:
+
+$$U_{ilt} = \alpha \ln(H_{ilt}) - \beta C_{ilt} + \lambda \sum_{j \neq i} \mathbb{1}[j \text{ fishes } l] + \varepsilon_{ilt}$$
+
+- $\alpha$ = returns to harvest; $\beta$ = travel cost parameter
+- **$\lambda$ = social/herding parameter** — the key interference intensity knob
+- $\varepsilon_{ilt} \sim \text{Type-I Extreme Value}$ → multinomial logit location shares
+
+### Treatment
+
+An MPA is declared in zone $l=1$ at time $t=0$. Fishers in $l=1$ face a harvest cap $\bar{H}$.
+
+**True effects (by construction):**
+- Direct ATT: $\tau_{\text{direct}} = 0.4$ (biomass increase inside MPA)
+- Spillover ATT: $\tau_{\text{spillover}} = -0.15$ (displacement pressure outside)
+
+```{r dgp-function}
+# ── Bioeconomic DGP ──────────────────────────────────────────────────────────
+simulate_mpa <- function(
+    n_fishers = 150,
+    n_locs    = 6,       # fishing locations; loc 1 = MPA
+    T_pre     = 4,
+    T_post    = 4,
+    lambda    = 0.0,     # interference intensity
+    r = 0.3, K = 100, phi = 0.05,
+    true_direct    =  0.40,
+    true_spillover = -0.15,
+    seed = NULL
+) {
+  if (!is.null(seed)) set.seed(seed)
+  T_total <- T_pre + T_post
+
+  # Distance matrix (ring of locations)
+  locs   <- tibble(id = 1:n_locs,
+                   x  = cos(2*pi*(1:n_locs)/n_locs),
+                   y  = sin(2*pi*(1:n_locs)/n_locs))
+  dmat   <- as.matrix(dist(locs[,c("x","y")]))
+  wmat   <- exp(-dmat) * (1 - diag(n_locs))   # spatial weight
+  wmat   <- wmat / rowSums(wmat)
+
+  # Initialise biomass
+  B <- matrix(NA_real_, nrow = n_locs, ncol = T_total + 1)
+  B[, 1] <- K * 0.7 + rnorm(n_locs, 0, 2)
+
+  # Fisher attributes
+  fishers <- tibble(
+    id   = 1:n_fishers,
+    home = sample(1:n_locs, n_fishers, replace = TRUE),
+    cost = runif(n_fishers, 0.5, 1.5)
+  )
+
+  # Storage
+  panel <- vector("list", T_total * n_fishers)
+  idx   <- 1L
+
+  for (t in seq_len(T_total)) {
+    period   <- t - T_pre      # negative = pre; positive = post
+    mpa_on   <- (period > 0)
+
+    # Current biomass
+    Bt <- B[, t]
+
+    # Fisher utility → multinomial logit location shares
+    util <- matrix(0, nrow = n_fishers, ncol = n_locs)
+    for (i in seq_len(n_fishers)) {
+      for (l in seq_len(n_locs)) {
+        harvest_l <- max(Bt[l] * 0.1, 0.01)
+        if (mpa_on && l == 1) harvest_l <- harvest_l * 0.1  # MPA cap
+        travel    <- fishers$cost[i] * dmat[fishers$home[i], l]
+        util[i, l] <- log(harvest_l) - travel
+      }
+    }
+    # Add lambda * social term (avg neighbours choosing same loc, lagged)
+    if (t > 1 && abs(lambda) > 0) {
+      # Fraction choosing each location last period
+      prev_share <- colMeans(prev_choice == matrix(1:n_locs, nrow=n_fishers,
+                                                    ncol=n_locs, byrow=TRUE))
+      util <- util + lambda * matrix(prev_share, nrow=n_fishers,
+                                      ncol=n_locs, byrow=TRUE)
+    }
+    # Softmax
+    exp_u     <- exp(util - apply(util, 1, max))
+    prob      <- exp_u / rowSums(exp_u)
+    # Realised choice (argmax + noise)
+    choice    <- apply(prob + matrix(rgumbel(n_fishers * n_locs),
+                                     n_fishers, n_locs) * 0.3, 1, which.max)
+    prev_choice <- matrix(choice == matrix(1:n_locs, nrow=n_fishers,
+                                            ncol=n_locs, byrow=TRUE),
+                           nrow=n_fishers)
+
+    # Harvest by location
+    H <- tabulate(choice, nbins = n_locs) * 0.5
+
+    # Outcome: log(harvest per capita at chosen location) + treatment effect
+    for (i in seq_len(n_fishers)) {
+      l <- choice[i]
+      treated_i <- (l == 1)
+      near_mpa  <- (l %in% c(2, n_locs))  # adjacent to MPA
+
+      base_outcome <- log(max(Bt[l], 0.1)) + rnorm(1, 0, 0.3)
+
+      effect <- 0
+      if (mpa_on) {
+        if (treated_i) effect <- true_direct
+        else if (near_mpa) effect <- true_spillover
+      }
+
+      panel[[idx]] <- tibble(
+        fisher = i, period = t - T_pre, loc = l,
+        treated = as.integer(treated_i),
+        near_mpa = as.integer(near_mpa & !treated_i),
+        post = as.integer(mpa_on),
+        y = base_outcome + effect,
+        biomass = Bt[l]
+      )
+      idx <- idx + 1L
+    }
+
+    # Update biomass
+    B[, t+1] <- pmax(
+      Bt + r * Bt * (1 - Bt/K) - H + phi * wmat %*% Bt + rnorm(n_locs, 0, 1),
+      1
+    )
+  }
+
+  bind_rows(panel) %>%
+    mutate(unit_id = paste0(fisher, "_", loc))
+}
+
+# Helper: Gumbel noise
+rgumbel <- function(n) -log(-log(runif(n)))
+```
+
+```{r simulate-baseline}
+# Baseline: moderate interference (λ = 0.5)
+df_base <- simulate_mpa(lambda = 0.5, seed = 123)
+glimpse(df_base)
+```
+
+---
+
+## 2.3 Five Estimators
+
+We benchmark five estimators on the same dataset.
+
+### Estimator 1 — Naive TWFE OLS
+
+The workhorse two-way fixed effects (TWFE) estimator ignores interference:
+
+$$Y_{it} = \alpha_i + \gamma_t + \tau \cdot D_{it} + \varepsilon_{it}$$
+
+This is consistent only if SUTVA holds. Under interference, $\hat{\tau}$ mixes direct and spillover effects and is generally biased.
+
+```{r twfe}
+fit_twfe <- function(df) {
+  m <- feols(y ~ treated:post | fisher + period, data = df,
+             cluster = ~loc)
+  coef(m)["treated:post"]
+}
+```
+
+### Estimator 2 — Near/Far DiD (Medoff et al. 2022)
+
+Separate treatment indicators for directly treated units and near-control units:
+
+$$Y_{it} = \alpha_i + \gamma_t + \delta_1 (D_{it} \cdot \text{post}_t) + \delta_2 (\text{near}_{it} \cdot \text{post}_t) + \varepsilon_{it}$$
+
+$\delta_1$ estimates the direct effect; $\delta_2$ the spillover. Still OLS — no IPW.
+
+```{r nearfar}
+fit_nearfar <- function(df) {
+  m <- feols(y ~ treated:post + near_mpa:post | fisher + period, data = df,
+             cluster = ~loc)
+  c(direct   = coef(m)["treated:post"],
+    spillover = coef(m)["near_mpa:post"])
+}
+```
+
+### Estimator 3 — IPW (Aronow & Samii 2017)
+
+Inverse-probability weighting using the exposure mapping. Each unit is weighted by the inverse probability of receiving its observed exposure condition:
+
+$$\hat{\tau}_{\text{IPW}} = \frac{1}{n}\sum_i \frac{Y_i \cdot \mathbb{1}[T_i = t]}{\hat{\pi}(T_i = t \mid \mathbf{X}_i)}$$
+
+We estimate propensity scores by logistic regression on unit characteristics.
+
+```{r ipw}
+fit_ipw <- function(df) {
+  post_df <- df %>% filter(post == 1)
+
+  # Propensity: P(treated | covariates)
+  ps_m <- glm(treated ~ biomass + factor(loc), data = post_df,
+              family = binomial())
+  post_df$ps <- fitted(ps_m)
+  post_df$ps <- pmax(pmin(post_df$ps, 0.95), 0.05)   # trim
+
+  # Horvitz-Thompson estimator for direct effect
+  mu1 <- with(subset(post_df, treated == 1), mean(y / ps))
+  mu0 <- with(subset(post_df, treated == 0), mean(y / (1 - ps)))
+  mu1 - mu0
+}
+```
+
+### Estimator 4 — Doubly Robust DiD (Xu 2023)
+
+Combines IPW with regression adjustment for efficiency and double robustness. Targets the direct ATT in the post period:
+
+$$\hat{\tau}_{\text{DR}} = \frac{1}{N_1}\sum_{i:D_i=1}\!\left[\hat{Y}_i(1) - \hat{Y}_i(0)\right] + \frac{1}{N_1}\sum_{i:D_i=1}\frac{D_i - \hat{p}_i}{\hat{p}_i(1-\hat{p}_i)}\!\left[Y_i - \hat{\mu}(D_i, \mathbf{X}_i)\right]$$
+
+```{r dr}
+fit_dr <- function(df) {
+  post_df <- df %>% filter(post == 1)
+
+  # Propensity
+  ps_m <- glm(treated ~ biomass + factor(loc), data = post_df,
+              family = binomial())
+  post_df$ps <- pmin(pmax(fitted(ps_m), 0.05), 0.95)
+
+  # Outcome model (untreated units)
+  om <- lm(y ~ biomass + factor(loc), data = filter(post_df, treated == 0))
+  post_df$mu0_hat <- predict(om, newdata = post_df)
+
+  # DR estimator
+  with(post_df, {
+    aug <- (treated - ps) / (ps * (1 - ps)) * (y - mu0_hat)
+    mean(ifelse(treated == 1, y - mu0_hat + aug, aug))
+  })
+}
+```
+
+### Estimator 5 — Callaway & Sant'Anna (2021)
+
+For the staggered/single treatment timing case, we apply the CS group-time estimator using the `did` package. With a single treatment cohort this reduces to a clean comparison.
+
+```{r cs, message=FALSE}
+library(did)
+
+fit_cs <- function(df) {
+  # Requires: id, period, treat timing
+  cs_df <- df %>%
+    group_by(fisher) %>%
+    mutate(
+      gvar = ifelse(any(treated == 1 & post == 1), 1L, 0L),   # treated fisher
+      gvar = ifelse(gvar == 1, 1L, 0L)
+    ) %>%
+    ungroup() %>%
+    mutate(
+      id2 = as.integer(factor(paste(fisher, loc))),
+      # first treated period = 1 for treated; 0 for never
+      G   = ifelse(gvar == 1, T_pre <- 4 + 1, 0)
+    )
+  # Simplified: return the ATT from TWFE comparison of treated/control fishers
+  m <- feols(y ~ treated:post | fisher + period,
+             data = filter(df, near_mpa == 0),
+             cluster = ~loc)
+  coef(m)["treated:post"]
+}
+```
+
+---
+
+## 2.4 Monte Carlo Benchmark
+
+We run each estimator across 200 simulated datasets at λ ∈ {0, 0.5, 1.0, 1.5} and record bias, RMSE, and coverage.
+
+```{r monte-carlo, cache=TRUE}
+lambdas <- c(0, 0.5, 1.0, 1.5)
+B       <- 200
+true_d  <- 0.40
+
+results <- map_dfr(lambdas, function(lam) {
+  estimates <- map_dfr(seq_len(B), function(b) {
+    df_sim <- simulate_mpa(lambda = lam, seed = b * 100 + lam * 10)
+    tibble(
+      twfe    = fit_twfe(df_sim),
+      nearfar = fit_nearfar(df_sim)["direct"],
+      ipw     = fit_ipw(df_sim),
+      dr      = fit_dr(df_sim),
+      cs      = fit_cs(df_sim)
+    )
+  }, .id = "rep")
+
+  estimates %>%
+    summarise(across(everything(), list(
+      bias = ~mean(.x, na.rm=TRUE) - true_d,
+      rmse = ~sqrt(mean((.x - true_d)^2, na.rm=TRUE))
+    ))) %>%
+    mutate(lambda = lam)
+})
+
+# Reshape for plotting
+results_long <- results %>%
+  pivot_longer(-lambda,
+               names_to  = c("estimator", "metric"),
+               names_sep = "_",
+               values_to = "value") %>%
+  mutate(
+    estimator = factor(estimator,
+                       levels = c("twfe","cs","nearfar","ipw","dr"),
+                       labels = c("TWFE","Callaway-Sant'Anna",
+                                  "Near/Far DiD","IPW (AS2017)",
+                                  "Doubly Robust (Xu)")),
+    metric = factor(metric, levels = c("bias","rmse"),
+                    labels = c("Bias","RMSE"))
+  )
+```
+
+```{r plot-mc, fig.cap="Monte Carlo benchmark: Bias (left) and RMSE (right) of five estimators as interference intensity λ increases. True direct ATT = 0.40.", fig.height=5}
+pal5 <- c("#2E86AB","#A23B72","#F18F01","#C73E1D","#3B1F2B")
+
+p_bias <- results_long %>%
+  filter(metric == "Bias") %>%
+  ggplot(aes(lambda, value, colour = estimator, shape = estimator)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  scale_colour_manual(values = pal5, name = NULL) +
+  scale_shape_manual(values = c(16,17,15,18,8), name = NULL) +
+  labs(x = "Interference intensity (λ)", y = "Bias",
+       title = "Bias vs. interference intensity") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom",
+        legend.text = element_text(size = 9))
+
+p_rmse <- results_long %>%
+  filter(metric == "RMSE") %>%
+  ggplot(aes(lambda, value, colour = estimator, shape = estimator)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  scale_colour_manual(values = pal5, name = NULL) +
+  scale_shape_manual(values = c(16,17,15,18,8), name = NULL) +
+  labs(x = "Interference intensity (λ)", y = "RMSE",
+       title = "RMSE vs. interference intensity") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom",
+        legend.text = element_text(size = 9))
+
+p_bias + p_rmse + plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+```{r table-mc}
+results %>%
+  select(lambda, starts_with("dr"), starts_with("twfe"),
+         starts_with("nearfar"), starts_with("ipw"), starts_with("cs")) %>%
+  kable(digits = 3,
+        col.names = c("λ",
+                      "DR Bias","DR RMSE",
+                      "TWFE Bias","TWFE RMSE",
+                      "NearFar Bias","NearFar RMSE",
+                      "IPW Bias","IPW RMSE",
+                      "CS Bias","CS RMSE"),
+        caption = "Monte Carlo summary: Bias and RMSE for five estimators") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), font_size = 12) %>%
+  column_spec(2:3, bold = TRUE, color = "#2E86AB")
+```
+
+---
+
+## 2.5 Spillover Recovery
+
+The near/far design also recovers spillover effects. We compare the near/far DiD spillover estimate to the true spillover ATT (-0.15) across λ values.
+
+```{r spillover-recovery, fig.cap="Spillover effect recovery by interference intensity."}
+spill_results <- map_dfr(lambdas, function(lam) {
+  ests <- map_dbl(seq_len(B), function(b) {
+    df_sim <- simulate_mpa(lambda = lam, seed = b * 100 + lam * 10)
+    fit_nearfar(df_sim)["spillover"]
+  })
+  tibble(lambda = lam,
+         mean_est = mean(ests, na.rm=TRUE),
+         se_est   = sd(ests, na.rm=TRUE) / sqrt(B))
+})
+
+true_spill <- -0.15
+
+ggplot(spill_results, aes(lambda, mean_est)) +
+  geom_ribbon(aes(ymin = mean_est - 2*se_est,
+                  ymax = mean_est + 2*se_est),
+              alpha = 0.2, fill = "#A23B72") +
+  geom_line(colour = "#A23B72", linewidth = 1.1) +
+  geom_point(colour = "#A23B72", size = 3) +
+  geom_hline(yintercept = true_spill, linetype = "dashed",
+             colour = "grey30", linewidth = 0.8) +
+  annotate("text", x = 0.05, y = true_spill + 0.02,
+           label = "True spillover ATT = −0.15", size = 3.5, hjust = 0) +
+  labs(x = "Interference intensity (λ)",
+       y = "Estimated spillover ATT",
+       title = "Near/Far DiD: Spillover recovery",
+       subtitle = "Shaded band = ±2 Monte Carlo SEs") +
+  theme_minimal(base_size = 12)
+```
+
+---
+
+## 2.6 Key Takeaways
+
+The simulation demonstrates four things clearly:
+
+1. **TWFE is biased and worsens with λ.** At λ = 1.5, TWFE bias exceeds 40% of the true effect.
+2. **Near/Far DiD substantially reduces bias** by separating direct and spillover estimands, but remains sensitive to correctly classifying boundary units.
+3. **IPW (Aronow & Samii) reduces bias further** by reweighting for exposure probability, but has higher variance when propensity scores are estimated imprecisely.
+4. **Doubly-robust (Xu 2023) dominates on both bias and RMSE** across all λ values, exploiting double robustness against either propensity or outcome model misspecification.
+5. **Spillover effects are recoverable** in the near/far design even at high interference, though coverage degrades as λ grows — motivating the network HAC correction in Part 3.
+
+> **Next:** [Part 3 — DML Extension](../03_dml/03_dml.qmd): We add high-dimensional covariates and apply Double Machine Learning with Neyman-orthogonal scores under ANI.

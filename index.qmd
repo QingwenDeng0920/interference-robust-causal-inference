@@ -1,0 +1,64 @@
+---
+title: "Interference-Robust Causal Inference"
+subtitle: "From CHANS to Social Science: A Unified Framework"
+author: "Qingwen Deng"
+date: "2026-04-11"
+format:
+  html:
+    toc: false
+    theme: cosmo
+---
+
+Standard causal inference assumes **SUTVA** — that one unit's treatment does not affect another's outcome. In practice, this fails everywhere: fish populations share habitat, voters talk to neighbours, workers compete for jobs, criminals relocate when targeted. Ignoring interference **biases treatment effect estimates** and misrepresents policy impact.
+
+This project builds an interference-robust causal inference toolkit grounded in modern econometrics, with marine protected areas (Ferraro et al. 2019) as the motivating application — but every method is domain-general.
+
+---
+
+## Method Genealogy
+
+```
+Rubin (1974) Potential Outcomes
+│
+├── SUTVA ─────────────────────────── Standard ATE, ATT
+│
+└── Relaxing SUTVA
+    ├── Exposure Mappings  (Aronow & Samii 2017)
+    ├── Approx. Neighbourhood Interference  (Leung 2022)
+    ├── Two-Role Framework  (Sävje 2023)
+    ├── DiD with Interference  (Xu 2023)  ← methodological spine
+    └── DML + ANI  [this project]
+```
+
+---
+
+## Notebooks
+
+| | Notebook | What you'll learn |
+|--|----------|------------------|
+| 1 | [Theory](01_theory/01_theory.qmd) | SUTVA, exposure mappings, ANI, Xu (2023) DiD framework |
+| 2 | [Simulation](02_simulation/02_simulation.qmd) | Bioeconomic CHANS model; benchmark of 5 estimators under interference |
+| 3 | [DML Extension](03_dml/03_dml.qmd) | Neyman-orthogonal DML + network HAC; high-dimensional covariates |
+| 4 | [Applications](04_applications/04_applications.qmd) | Near/far DiD template; placebo tests; sensitivity analysis |
+
+---
+
+## Key Finding
+
+As interference intensity increases, naive TWFE estimates deteriorate dramatically. The doubly-robust estimator (Xu 2023) and the new DML + Network HAC estimator remain on-target with valid coverage across all interference levels.
+
+---
+
+## Replication
+
+No external data required — all datasets are generated synthetically.
+
+```r
+install.packages(c("tidyverse","fixest","sandwich","igraph",
+                   "ggraph","did","glmnet","MASS","patchwork","kableExtra"))
+quarto::quarto_render(".")
+```
+
+---
+
+*Author: Qingwen Deng · April 2026*

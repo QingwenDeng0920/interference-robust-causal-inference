@@ -1,0 +1,296 @@
+---
+title: "Part 1: Theoretical Foundations"
+subtitle: "Potential Outcomes, Interference, and Exposure Mappings"
+author: "Qingwen Deng"
+date: "2026-04-11"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    theme: cosmo
+    fig-width: 8
+    fig-height: 5
+bibliography: ../references.bib
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.align = "center"
+)
+library(tidyverse)
+library(igraph)
+library(ggraph)
+library(patchwork)
+set.seed(42)
+```
+
+## 1.1 The Rubin Causal Model
+
+The **potential outcomes framework** (Rubin 1974) defines causal effects through counterfactuals. For a binary treatment $D_i \in \{0,1\}$, unit $i$'s **potential outcomes** are $Y_i(1)$ (treated) and $Y_i(0)$ (untreated). The individual treatment effect is $\tau_i = Y_i(1) - Y_i(0)$, but only one potential outcome is ever observed (the **fundamental problem of causal inference**).
+
+The **Average Treatment Effect** is:
+$$\text{ATE} = \mathbb{E}[\tau_i] = \mathbb{E}[Y_i(1) - Y_i(0)]$$
+
+The **Average Treatment Effect on the Treated** (ATT):
+$$\text{ATT} = \mathbb{E}[\tau_i \mid D_i = 1] = \mathbb{E}[Y_i(1) - Y_i(0) \mid D_i = 1]$$
+
+Identification requires **SUTVA**.
+
+---
+
+## 1.2 SUTVA and Its Failure
+
+**SUTVA** (Stable Unit Treatment Value Assumption; Cox 1958; Rubin 1980) comprises two components:
+
+**No interference:** $Y_i(\mathbf{d}) = Y_i(d_i)$ for all treatment vectors $\mathbf{d}$. Unit $i$'s outcome depends only on its own treatment, not on others'.
+
+**No hidden versions:** Treatment is well-defined — there is a single version of $D_i = 1$.
+
+SUTVA is routinely violated in social settings:
+
+- **Marine conservation:** Protected area restrictions displace fishing effort to unprotected zones; nearby fish stocks are affected by distant policy.
+- **Criminal justice:** Policing hot-spots displaces crime rather than eliminating it.
+- **Voter mobilization:** Door-to-door canvassing reaches household members not directly targeted.
+- **Labour markets:** Minimum wage floors affect wages of workers at firms not directly covered.
+
+When SUTVA fails, the potential outcome notation must expand to $Y_i(\mathbf{d})$, a function of the entire $2^n$-dimensional treatment vector — computationally intractable.
+
+```{r sutva-violation, fig.cap="SUTVA holds (left) vs. fails (right). Interference links create cross-unit dependencies."}
+# Illustrate SUTVA-compliant vs. interference network
+make_net <- function(n, edges, title) {
+  g <- make_empty_graph(n = n, directed = FALSE)
+  if (length(edges) > 0) g <- add_edges(g, edges)
+  V(g)$treated <- c(rep(1, n %/% 2), rep(0, n - n %/% 2))
+  V(g)$color <- ifelse(V(g)$treated, "#2E86AB", "#E8E8E8")
+  V(g)$label <- paste0("i=", 1:n)
+  list(g = g, title = title)
+}
+
+n <- 8
+# No interference: isolated nodes
+p1_data <- make_net(n, c(), "SUTVA holds\n(no interference)")
+# Network interference
+edges_int <- c(1,3, 2,4, 3,5, 4,6, 5,7, 1,2, 6,8)
+p2_data <- make_net(n, edges_int, "SUTVA violated\n(network interference)")
+
+plot_net <- function(d) {
+  ggraph(d$g, layout = "circle") +
+    geom_edge_link(colour = "#999999", width = 0.8, alpha = 0.6) +
+    geom_node_point(aes(colour = factor(treated)), size = 8) +
+    geom_node_text(aes(label = label), size = 3, colour = "white", fontface = "bold") +
+    scale_colour_manual(values = c("0" = "#CCCCCC", "1" = "#2E86AB"),
+                        labels = c("Control", "Treated"),
+                        name = NULL) +
+    labs(title = d$title) +
+    theme_graph(base_size = 12) +
+    theme(legend.position = "bottom")
+}
+
+plot_net(p1_data) + plot_net(p2_data)
+```
+
+---
+
+## 1.3 Exposure Mappings
+
+Aronow & Samii (2017) restore tractability by assuming **stratified interference**: potential outcomes depend on treatment only through a low-dimensional **exposure mapping** $T_i = f(\mathbf{D}, \mathcal{G}_i)$, where $\mathcal{G}_i$ is unit $i$'s network neighbourhood.
+
+Formally, $Y_i(\mathbf{d}) = Y_i(\mathbf{d}')$ whenever $f(\mathbf{d}, \mathcal{G}_i) = f(\mathbf{d}', \mathcal{G}_i)$.
+
+### Standard exposure conditions
+
+For binary treatment on a graph $\mathcal{G}$:
+
+| Exposure | $T_i$ value | Meaning |
+|----------|-------------|---------|
+| Direct only | $(1, 0)$ | Treated; no treated neighbours |
+| Direct + spillover | $(1, 1)$ | Treated; at least one treated neighbour |
+| Indirect only | $(0, 1)$ | Untreated; at least one treated neighbour |
+| Pure control | $(0, 0)$ | Untreated; no treated neighbours |
+
+### Estimands under exposure mappings
+
+$$\delta_{\text{direct}} = \mathbb{E}[Y_i(1,1) - Y_i(0,1)] \quad \text{(direct effect)}$$
+$$\delta_{\text{spillover}} = \mathbb{E}[Y_i(0,1) - Y_i(0,0)] \quad \text{(spillover / indirect effect)}$$
+$$\delta_{\text{total}} = \mathbb{E}[Y_i(1,1) - Y_i(0,0)] \quad \text{(total effect)}$$
+
+```{r exposure-map, fig.cap="Exposure conditions for a sample network under partial treatment."}
+set.seed(7)
+n <- 12
+g <- sample_gnp(n, 0.25)
+V(g)$treated <- sample(c(0,1), n, replace = TRUE, prob = c(0.6, 0.4))
+
+# Compute exposure condition
+adj <- as_adjacency_matrix(g, sparse = FALSE)
+nbr_treated <- as.numeric(adj %*% V(g)$treated > 0)
+
+exposure <- case_when(
+  V(g)$treated == 1 & nbr_treated == 1 ~ "Direct + Spillover",
+  V(g)$treated == 1 & nbr_treated == 0 ~ "Direct only",
+  V(g)$treated == 0 & nbr_treated == 1 ~ "Indirect only",
+  TRUE ~ "Pure control"
+)
+
+V(g)$exposure <- exposure
+
+pal <- c(
+  "Direct + Spillover" = "#C0392B",
+  "Direct only"        = "#2E86AB",
+  "Indirect only"      = "#F39C12",
+  "Pure control"       = "#BDC3C7"
+)
+
+ggraph(g, layout = "fr") +
+  geom_edge_link(colour = "#AAAAAA", width = 0.6) +
+  geom_node_point(aes(colour = exposure), size = 10) +
+  scale_colour_manual(values = pal, name = "Exposure condition") +
+  labs(title = "Exposure mapping on a random network",
+       subtitle = "Node colour = exposure condition; edges = social/spatial links") +
+  theme_graph(base_size = 12) +
+  theme(legend.position = "right")
+```
+
+---
+
+## 1.4 Approximate Neighbourhood Interference (ANI)
+
+Leung (2022, *Econometrica*) relaxes the binary stratification in Aronow & Samii by allowing **distant units to matter, but less**. Under ANI:
+
+$$|Y_i(\mathbf{d}) - Y_i(\mathbf{d}')| \leq \sum_{j \neq i} \kappa(d_{ij}) \cdot |d_j - d_j'|$$
+
+where $\kappa(r) \to 0$ as network distance $r \to \infty$. Effects decay with distance but are never exactly zero.
+
+**Key results (Leung 2022):**
+
+- IPW estimators constructed from exposure mappings remain consistent under ANI.
+- Variance must use a **network HAC estimator** — standard cluster SE undercovers.
+- The effective sample size shrinks with the extent of interference.
+
+### Network HAC intuition
+
+Under ANI, residuals are correlated across nearby units. The HAC variance estimator sums the covariance contributions weighted by a kernel:
+
+$$\hat{V}_{\text{HAC}} = \frac{1}{n^2} \sum_i \sum_j K\!\left(\frac{d_{ij}}{h_n}\right) \hat{\varepsilon}_i \hat{\varepsilon}_j \mathbf{x}_i \mathbf{x}_j'$$
+
+where $h_n$ is a bandwidth that grows with $n$, and $K(\cdot)$ is a Bartlett or similar kernel.
+
+```{r hac-intuition, fig.cap="Spatial correlation of residuals (left) falls with distance. Naive SE underestimates true variance when correlation is ignored (right)."}
+# Simulate spatially correlated residuals
+n_pts <- 200
+coords <- matrix(runif(2 * n_pts), ncol = 2)
+D <- as.matrix(dist(coords))
+# Exponential covariance
+Sigma <- exp(-D / 0.15)
+eps <- MASS::mvrnorm(1, mu = rep(0, n_pts), Sigma = Sigma)
+
+# Empirical correlogram
+cuts <- seq(0, 0.8, by = 0.08)
+corr_dat <- map_dfr(seq_along(cuts[-1]), function(k) {
+  pairs <- which(D > cuts[k] & D <= cuts[k+1], arr.ind = TRUE)
+  pairs <- pairs[pairs[,1] < pairs[,2], , drop = FALSE]
+  if (nrow(pairs) == 0) return(NULL)
+  tibble(
+    dist_mid = (cuts[k] + cuts[k+1]) / 2,
+    corr = cor(eps[pairs[,1]], eps[pairs[,2]])
+  )
+})
+
+p_corr <- ggplot(corr_dat, aes(dist_mid, corr)) +
+  geom_col(fill = "#2E86AB", alpha = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(x = "Distance bin", y = "Empirical correlation",
+       title = "Spatial correlation of residuals") +
+  theme_minimal(base_size = 12)
+
+# Naive vs HAC SE comparison (Monte Carlo sketch)
+set.seed(99)
+B <- 500
+n_s <- 80
+naive_se <- numeric(B); hac_se <- numeric(B)
+for (b in seq_len(B)) {
+  xy <- matrix(runif(2 * n_s), ncol = 2)
+  dd <- as.matrix(dist(xy))
+  Sig <- exp(-dd / 0.2)
+  y <- MASS::mvrnorm(1, mu = rep(0, n_s), Sigma = Sig)
+  x <- rnorm(n_s)
+  fit <- lm(y ~ x)
+  naive_se[b] <- summary(fit)$coef[2, 2]
+  # Simplified HAC: weight pairs by kernel
+  res <- residuals(fit)
+  xv  <- x - mean(x)
+  kern <- ifelse(dd < 0.3, 1 - dd/0.3, 0)
+  diag(kern) <- 1
+  hac_var <- sum(kern * outer(res * xv, res * xv)) / (n_s^2 * var(x)^2)
+  hac_se[b] <- sqrt(max(hac_var, 0))
+}
+
+se_df <- bind_rows(
+  tibble(SE = naive_se, type = "Naive (cluster)"),
+  tibble(SE = hac_se,   type = "Network HAC")
+)
+
+p_se <- ggplot(se_df, aes(SE, fill = type)) +
+  geom_histogram(bins = 40, alpha = 0.7, position = "identity") +
+  scale_fill_manual(values = c("#E74C3C", "#2E86AB"), name = NULL) +
+  labs(x = "Standard error estimate", y = "Count",
+       title = "Naive SE vs. Network HAC",
+       subtitle = "HAC corrects for spatial correlation") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+p_corr + p_se
+```
+
+---
+
+## 1.5 The Two-Role Framework (Sävje 2023)
+
+Sävje (2023, *Biometrika*) draws a sharp conceptual distinction that clarifies the literature:
+
+- **Definitional role:** The exposure mapping *defines* which effects we care about (direct, spillover, total). This is a *choice* by the researcher.
+- **Structural role:** The exposure mapping *encodes* assumptions about how treatment propagates through the network. This is a *claim about the world*.
+
+These two roles are logically independent. A researcher can define an estimand using a simple exposure mapping (e.g., share of treated neighbours) without claiming that the true DGP honours exactly that mapping.
+
+**Consistency result (Sävje 2023, Theorem 1):** IPW estimators targeting the *definitional* estimand remain consistent as long as the specification error (the fraction of units whose true exposure differs from the assumed mapping) is small in an appropriate sense — specifically, that misspecified units' errors are uncorrelated with their outcomes.
+
+This is a crucial robustness result: exact specification of the exposure mapping is not required for valid inference on the definitional estimand.
+
+---
+
+## 1.6 DiD with Interference (Xu 2023)
+
+Xu (2023, Rutgers WP) combines the potential outcomes framework with **difference-in-differences** under interference. The key adaptations are:
+
+**Expanded potential outcomes:** $Y_{it}(D_t, \mathcal{N}_{it})$ where $D_t$ is a treatment vector and $\mathcal{N}_{it}$ is unit $i$'s relevant neighbourhood in period $t$.
+
+**Finite population perspective:** Avoids superpopulation assumptions; effects are defined over a fixed set of $N$ units.
+
+**Target estimands:**
+$$\text{Direct ATT} = \frac{1}{N_1} \sum_{i: D_i=1} [Y_{it}(1, \mathcal{N}_{it}) - Y_{it}(0, \mathcal{N}_{it})]$$
+$$\text{Spillover ATT} = \frac{1}{N_0^\partial} \sum_{i \in \partial} [Y_{it}(0, \mathcal{N}_{it}^+) - Y_{it}(0, \mathcal{N}_{it}^-)]$$
+
+where $\partial$ denotes boundary (near-control) units and $\mathcal{N}^+$ / $\mathcal{N}^-$ denote having / not having treated neighbours.
+
+**Modified parallel trends:** Pre-treatment trends must be parallel *after conditioning on neighbourhood composition* — a stricter requirement than standard DiD.
+
+**Doubly-robust estimation:** The estimator combines IPW (correct propensity score *or* correct outcome model for consistency) with regression adjustment for efficiency.
+
+This framework becomes the **methodological spine** of Part 2 (simulation) and Part 4 (empirical template).
+
+---
+
+## Summary
+
+| Concept | Key paper | Solves |
+|---------|-----------|--------|
+| Potential outcomes | Rubin (1974) | Defines causal effects |
+| SUTVA | Rubin (1980) | Enables identification under no interference |
+| Exposure mappings | Aronow & Samii (2017) | Tractable estimation with interference |
+| ANI + network HAC | Leung (2022) | Inference when far units matter |
+| Two-role framework | Sävje (2023) | Robustness to misspecified exposure |
+| DiD with interference | Xu (2023) | Panel data; direct + spillover ATT |
+
+> **Next:** [Part 2 — Simulation](../02_simulation/02_simulation.qmd): We operationalise these concepts in a bioeconomic CHANS model and benchmark all five estimators.

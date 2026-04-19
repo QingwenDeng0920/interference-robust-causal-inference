@@ -1,0 +1,28 @@
+project:
+  type: website
+  output-dir: docs
+
+website:
+  title: "Interference-Robust Causal Inference"
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - href: 01_theory/01_theory.qmd
+        text: "1. Theory"
+      - href: 02_simulation/02_simulation.qmd
+        text: "2. Simulation"
+      - href: 03_dml/03_dml.qmd
+        text: "3. DML"
+      - href: 04_applications/04_applications.qmd
+        text: "4. Applications"
+    right:
+      - icon: github
+        href: https://github.com/your-username/interference-robust-causal-inference
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-fold: true
+    highlight-style: github
